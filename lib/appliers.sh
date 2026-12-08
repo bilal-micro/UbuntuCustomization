@@ -957,7 +957,10 @@ EOF
 
   if [[ -n "${DISPLAY:-}" || -n "${WAYLAND_DISPLAY:-}" ]] && [[ -x "$bin_path" ]]; then
     pkill -x "theme-widgets" 2>/dev/null || true
-    sleep 0.2
+    for _ in $(seq 1 20); do
+      pgrep -x "theme-widgets" >/dev/null 2>&1 || break
+      sleep 0.1
+    done
     GDK_BACKEND=x11 nohup "$bin_path" >/dev/null 2>&1 &
     disown 2>/dev/null || true
     log_ok "Fast C++ desktop widgets launched (Top-Right Clock/Stats/Todo + Top-Left Power Panel)"
@@ -1001,8 +1004,19 @@ EOF
     fi
   fi
 
+  local verity_unit="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/verity-agent.service"
+  if [[ -f "$verity_unit" ]] && command -v systemctl >/dev/null 2>&1; then
+    systemctl --user daemon-reload 2>/dev/null || true
+    systemctl --user enable --now verity-agent.service 2>/dev/null || true
+    log_ok "Verity Agent service started (127.0.0.1:8765)"
+  fi
+
   if [[ -n "${DISPLAY:-}" || -n "${WAYLAND_DISPLAY:-}" ]]; then
     pkill -x "theme-companion" 2>/dev/null || true
+    for _ in $(seq 1 20); do
+      pgrep -x "theme-companion" >/dev/null 2>&1 || break
+      sleep 0.1
+    done
     GDK_BACKEND=x11 nohup "$bin_path" >/dev/null 2>&1 &
     disown 2>/dev/null || true
     log_ok "C++ Verity AI Companion launched at bottom-left ($bin_path)"
