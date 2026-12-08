@@ -33,6 +33,39 @@ inline std::string escape(const std::string& s) {
 inline std::string unescape(const std::string& s) {
     std::string out;
     out.reserve(s.size());
+    auto hexval = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        return -1;
+    };
+    auto read4hex = [&](size_t at, unsigned& cp) -> bool {
+        if (at + 3 >= s.size()) return false;
+        cp = 0;
+        for (size_t k = 0; k < 4; ++k) {
+            int h = hexval(s[at + k]);
+            if (h < 0) return false;
+            cp = (cp << 4) | static_cast<unsigned>(h);
+        }
+        return true;
+    };
+    auto append_utf8 = [&](unsigned cp) {
+        if (cp <= 0x7F) {
+            out += static_cast<char>(cp);
+        } else if (cp <= 0x7FF) {
+            out += static_cast<char>(0xC0 | (cp >> 6));
+            out += static_cast<char>(0x80 | (cp & 0x3F));
+        } else if (cp <= 0xFFFF) {
+            out += static_cast<char>(0xE0 | (cp >> 12));
+            out += static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
+            out += static_cast<char>(0x80 | (cp & 0x3F));
+        } else {
+            out += static_cast<char>(0xF0 | (cp >> 18));
+            out += static_cast<char>(0x80 | ((cp >> 12) & 0x3F));
+            out += static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
+            out += static_cast<char>(0x80 | (cp & 0x3F));
+        }
+    };
     for (size_t i = 0; i < s.size(); ++i) {
         if (s[i] == '\\' && i + 1 < s.size()) {
             char n = s[++i];
@@ -45,6 +78,22 @@ inline std::string unescape(const std::string& s) {
                 case 'n':  out += '\n'; break;
                 case 'r':  out += '\r'; break;
                 case 't':  out += '\t'; break;
+                case 'u': {
+                    unsigned cp = 0;
+                    if (!read4hex(i + 1, cp)) { out += n; break; }
+                    i += 4;
+                    // Combine UTF-16 surrogate pairs into a single code point.
+                    if (cp >= 0xD800 && cp <= 0xDBFF && i + 6 < s.size() &&
+                        s[i + 1] == '\\' && s[i + 2] == 'u') {
+                        unsigned lo = 0;
+                        if (read4hex(i + 3, lo) && lo >= 0xDC00 && lo <= 0xDFFF) {
+                            cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                            i += 6;
+                        }
+                    }
+                    append_utf8(cp);
+                    break;
+                }
                 default:   out += n;    break;
             }
         } else {

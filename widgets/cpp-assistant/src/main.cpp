@@ -1,8 +1,11 @@
+#include "agent_client.hpp"
 #include "ai_client.hpp"
 #include "json_mini.hpp"
+#include "single_instance.hpp"
 
 #include <cairo.h>
 #include <gdk/gdk.h>
+#include <gdk-pixbuf/gdk-pixbuf.h>
 #include <gtk/gtk.h>
 #include <signal.h>
 #include <sys/stat.h>
@@ -11,11 +14,14 @@
 #include <unistd.h>
 
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <fstream>
 #include <sstream>
 #include <string>
 #include <thread>
+#include <vector>
+#include <atomic>
 
 struct ThemeColors {
     std::string bg         = "#1a1b26";
@@ -70,6 +76,29 @@ struct AppState {
     GtkWidget* send_btn = nullptr;
     GtkWidget* status_lbl = nullptr;
 
+    // Busy indicator / Stop / New-Session controls
+    GtkWidget* stop_btn = nullptr;
+    GtkWidget* new_session_btn = nullptr;
+    guint status_poll_id = 0;
+    std::string current_phase = "idle";
+    std::string current_tool;
+
+    // Screen capture / vision preview strip
+    GtkWidget* screen_btn = nullptr;
+    GtkWidget* preview_box = nullptr;
+    GtkWidget* preview_img = nullptr;
+    GtkWidget* explain_btn = nullptr;
+    GtkWidget* ocr_btn = nullptr;
+    GtkWidget* solve_btn = nullptr;
+
+    // Docked tool-approval bar
+    GtkWidget* approval_box = nullptr;
+    GtkWidget* approval_lbl = nullptr;
+    GtkWidget* approve_btn = nullptr;
+    GtkWidget* deny_btn = nullptr;
+    std::string pending_action_id;
+    bool screen_busy = false;
+
     // Provider/Key & Voice controls
     GtkWidget* prov_combo = nullptr;
     GtkWidget* model_entry = nullptr;
@@ -81,6 +110,15 @@ struct AppState {
     GtkWidget* voice_combo = nullptr;
     GtkWidget* rate_scale = nullptr;
     GtkWidget* pitch_scale = nullptr;
+
+    // Privileges / browser controls
+    GtkWidget* full_access_chk = nullptr;
+    GtkWidget* outside_home_chk = nullptr;
+    GtkWidget* default_browser_chk = nullptr;
+    bool full_access = true;
+    bool allow_outside_home = true;
+    bool browser_auto_approve = true;
+    std::string browser_mode = "default";
 
     std::string tts_engine = "piper"; // piper (local neural) | spd-say
     std::string tts_voice  = "female1";
@@ -104,6 +142,9 @@ struct AppState {
 
 static AppState g_app;
 static const char* MIC_WAV_PATH = "/tmp/verity_mic.wav";
+static std::atomic<uint64_t> g_speak_gen{0};
+static std::atomic<bool> g_cancel_flag{false};
+static std::atomic<bool> g_status_poll_inflight{false};
 
 static void save_window_pos(int x, int y) {
     std::string dir = config_dir();
@@ -120,6 +161,28 @@ static bool load_window_pos(int& x, int& y) {
             y = std::stoi(m["y"]);
             return true;
         } catch (...) {}
+    }
+    return false;
+}
+
+// A saved position is only usable if a meaningful slice of the window lands on a
+// monitor. Monitor layouts change (unplugged/rotated screens), which can leave a
+// restored window fully off-screen and make the app look dead.
+static bool rect_visible_on_any_monitor(int x, int y, int w, int h) {
+    GdkDisplay* disp = gdk_display_get_default();
+    if (!disp) return true;
+    if (w <= 0 || h <= 0) return false;
+    int n = gdk_display_get_n_monitors(disp);
+    for (int i = 0; i < n; ++i) {
+        GdkMonitor* mon = gdk_display_get_monitor(disp, i);
+        if (!mon) continue;
+        GdkRectangle area{};
+        gdk_monitor_get_workarea(mon, &area);
+        int ix = std::max(x, area.x);
+        int iy = std::max(y, area.y);
+        int ax = std::min(x + w, area.x + area.width);
+        int ay = std::min(y + h, area.y + area.height);
+        if (ax - ix >= 48 && ay - iy >= 48) return true;
     }
     return false;
 }
@@ -192,6 +255,9 @@ static void load_theme_colors() {
         ".ts-ai-card { background-color: " + t.bg_alt + "; border: 1.5px solid " + t.border + "; border-radius: 18px; padding: 14px 16px; color: " + t.fg + "; box-shadow: 0 8px 24px rgba(0,0,0,0.45); }\n"
         ".ts-ai-title { color: " + t.accent + "; font-weight: 800; font-size: 13px; letter-spacing: 0.8px; }\n"
         ".ts-ai-status { color: " + t.fg_muted + "; font-size: 11px; }\n"
+        ".ts-ai-status-busy { color: " + t.accent + "; font-size: 11px; font-weight: 600; }\n"
+        ".ts-ai-status-warn { color: " + t.warning + "; font-size: 11px; font-weight: 600; }\n"
+        ".ts-ai-label { color: " + t.fg + "; font-size: 13px; }\n"
         ".ts-ai-btn { background-image: none; background-color: " + t.bg_surface + "; color: " + t.fg + "; border: 1px solid " + t.border + "; border-radius: 10px; padding: 5px 9px; min-width: 30px; min-height: 28px; font-size: 13px; transition: all 120ms ease; }\n"
         ".ts-ai-btn:hover { background-color: " + t.border + "; border-color: " + t.accent + "; color: " + t.accent + "; }\n"
         ".ts-ai-btn:active { background-color: " + t.accent + "; color: " + t.bg + "; border-color: " + t.accent + "; }\n"
@@ -238,6 +304,16 @@ static void load_ai_config() {
         try { g_app.tts_pitch = std::stoi(m["tts_pitch"]); } catch (...) {}
     }
 
+    auto boolv = [&](const char* k, bool def) -> bool {
+        if (!m.count(k)) return def;
+        const std::string& v = m[k];
+        return (v == "1" || v == "true" || v == "yes" || v == "on");
+    };
+    if (m.count("full_access"))        g_app.full_access = boolv("full_access", g_app.full_access);
+    if (m.count("allow_outside_home")) g_app.allow_outside_home = boolv("allow_outside_home", g_app.allow_outside_home);
+    if (m.count("browser_auto_approve")) g_app.browser_auto_approve = boolv("browser_auto_approve", g_app.browser_auto_approve);
+    if (m.count("browser_mode") && !m["browser_mode"].empty()) g_app.browser_mode = m["browser_mode"];
+
     // Migrate old placeholder opencode URL / typo model
     if (g_app.ai.provider == "opencode") {
         if (g_app.ai.endpoint == "https://api.opencode.ai/v1/chat/completions") {
@@ -263,7 +339,12 @@ static void save_ai_config() {
         << "  \"tts_engine\": \"" << json_mini::escape(g_app.tts_engine) << "\",\n"
         << "  \"tts_voice\": \"" << json_mini::escape(g_app.tts_voice) << "\",\n"
         << "  \"tts_rate\": \"" << g_app.tts_rate << "\",\n"
-        << "  \"tts_pitch\": \"" << g_app.tts_pitch << "\"\n"
+        << "  \"tts_pitch\": \"" << g_app.tts_pitch << "\",\n"
+        << "  \"full_access\": \"" << (g_app.full_access ? "true" : "false") << "\",\n"
+        << "  \"require_approval\": \"" << (g_app.full_access ? "false" : "true") << "\",\n"
+        << "  \"allow_outside_home\": \"" << ((g_app.full_access || g_app.allow_outside_home) ? "true" : "false") << "\",\n"
+        << "  \"browser_auto_approve\": \"" << (g_app.full_access ? "true" : "false") << "\",\n"
+        << "  \"browser_mode\": \"" << json_mini::escape(g_app.browser_mode) << "\"\n"
         << "}\n";
     ofs.close();
     chmod(path.c_str(), 0600);
@@ -284,6 +365,44 @@ static void append_chat(const std::string& who, const std::string& msg) {
     append_chat_raw(prefix);
 }
 
+static std::string format_status_badge(bool busy, const std::string& phase, const std::string& tool) {
+    if (!busy || phase.empty() || phase == "idle") return "Idle";
+    if (phase == "thinking") return "Thinking...";
+    if (phase == "tool") return tool.empty() ? "Running tool..." : ("Running " + tool + "...");
+    if (phase == "waiting_approval") return "Waiting for approval...";
+    if (phase == "cancelling") return "Cancelling...";
+    return "Thinking...";
+}
+
+// GTK main thread only: sync the status badge, halo phase and control sensitivity.
+static void apply_status_ui(bool busy, const std::string& phase, const std::string& tool) {
+    g_app.current_phase = phase;
+    g_app.current_tool = tool;
+
+    if (g_app.status_lbl) {
+        std::string badge = format_status_badge(busy, phase, tool);
+        gtk_label_set_text(GTK_LABEL(g_app.status_lbl), badge.c_str());
+        auto* ctx = gtk_widget_get_style_context(g_app.status_lbl);
+        gtk_style_context_remove_class(ctx, "ts-ai-status-busy");
+        gtk_style_context_remove_class(ctx, "ts-ai-status-warn");
+        if (busy && !phase.empty() && phase != "idle") {
+            if (phase == "waiting_approval" || phase == "cancelling") {
+                gtk_style_context_add_class(ctx, "ts-ai-status-warn");
+            } else {
+                gtk_style_context_add_class(ctx, "ts-ai-status-busy");
+            }
+        }
+    }
+
+    if (g_app.stop_btn) {
+        gtk_widget_set_sensitive(g_app.stop_btn, busy && phase != "cancelling");
+    }
+    if (g_app.new_session_btn) {
+        gtk_widget_set_sensitive(g_app.new_session_btn, !busy);
+    }
+    if (g_app.face_area) gtk_widget_queue_draw(g_app.face_area);
+}
+
 // Draw Verity (Minecraft ARG yellow smiley sphere) in Cairo, synced with system theme halo
 static gboolean on_draw_face(GtkWidget* widget, cairo_t* cr, gpointer) {
     int w = gtk_widget_get_allocated_width(widget);
@@ -292,7 +411,10 @@ static gboolean on_draw_face(GtkWidget* widget, cairo_t* cr, gpointer) {
     double r = std::min(w, h) * 0.42;
 
     double ar, ag, ab;
-    hex_to_rgba(g_app.recording ? g_app.theme.error : g_app.theme.accent, ar, ag, ab);
+    const std::string halo_color = g_app.recording
+        ? g_app.theme.error
+        : (g_app.current_phase == "waiting_approval" ? g_app.theme.warning : g_app.theme.accent);
+    hex_to_rgba(halo_color, ar, ag, ab);
 
     // Outer glowing halo in active system theme accent (or red when mic recording)
     cairo_arc(cr, cx, cy, r + 4.0, 0, 2 * M_PI);
@@ -406,27 +528,131 @@ static void on_save_keys(GtkButton*, gpointer) {
     g_app.ai.endpoint     = gtk_entry_get_text(GTK_ENTRY(g_app.endpoint_entry));
     g_app.ai.stt_endpoint = gtk_entry_get_text(GTK_ENTRY(g_app.stt_entry));
     g_app.ai.api_key      = gtk_entry_get_text(GTK_ENTRY(g_app.key_entry));
+    if (g_app.full_access_chk) {
+        g_app.full_access = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(g_app.full_access_chk));
+    }
+    if (g_app.outside_home_chk) {
+        g_app.allow_outside_home = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(g_app.outside_home_chk));
+    }
+    if (g_app.default_browser_chk) {
+        g_app.browser_mode = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(g_app.default_browser_chk))
+                             ? "default" : "chromium";
+    }
     apply_voice_controls_from_ui();
     save_ai_config();
 
     std::string st = g_app.ai.provider + " (" + g_app.ai.model + ")";
-    gtk_label_set_text(GTK_LABEL(g_app.status_lbl), st.c_str());
+    if (g_app.status_lbl) gtk_widget_set_tooltip_text(g_app.status_lbl, st.c_str());
     g_app.settings_visible = false;
     gtk_widget_hide(g_app.settings_box);
     append_chat("System", "Saved config: " + st + " | Voice: " + g_app.tts_engine + " (" + g_app.tts_voice + ")");
     g_idle_add(+[](gpointer) -> gboolean { anchor_bottom_left(); return G_SOURCE_REMOVE; }, nullptr);
 }
 
-static std::string sanitize_for_tts(const std::string& s) {
+static std::string strip_tool_markup_for_tts(const std::string& s) {
     std::string out;
     out.reserve(s.size());
-    for (char c : s) {
-        if (c == '"' || c == '`' || c == '$' || c == '\\') out += ' ';
-        else if (c == '\n' || c == '\r') out += ' ';
-        else out += c;
+    size_t i = 0, n = s.size();
+    while (i < n) {
+        if (s.compare(i, 11, "<tool_call>") == 0) {
+            size_t close = s.find("</tool_call>", i + 11);
+            i = (close == std::string::npos) ? n : close + 12;
+            out += ' ';
+            continue;
+        }
+        if (s[i] == '<') {
+            size_t gt = s.find('>', i + 1);
+            if (gt != std::string::npos) {
+                std::string tag = s.substr(i, gt - i + 1);
+                for (char& c : tag) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                if (tag.find("dsml") != std::string::npos) {
+                    i = gt + 1;
+                    out += ' ';
+                    continue;
+                }
+            }
+        }
+        out += s[i++];
     }
-    if (out.size() > 600) out = out.substr(0, 600);
     return out;
+}
+
+static std::string sanitize_for_tts(const std::string& s) {
+    std::string src = strip_tool_markup_for_tts(s);
+    auto replace_all = [](std::string& hay, const std::string& needle, const std::string& rep) {
+        if (needle.empty()) return;
+        size_t pos = 0;
+        while ((pos = hay.find(needle, pos)) != std::string::npos) {
+            hay.replace(pos, needle.size(), rep);
+            pos += rep.size();
+        }
+    };
+    // Typographic dashes/quotes -> spoken-friendly punctuation.
+    replace_all(src, "\xE2\x80\x94", ", "); // em dash
+    replace_all(src, "\xE2\x80\x93", "-");  // en dash
+    replace_all(src, "\xE2\x88\x92", "-");  // minus sign
+    replace_all(src, "\xE2\x80\x98", "'");  // left single quote
+    replace_all(src, "\xE2\x80\x99", "'");  // right single quote
+    replace_all(src, "\xE2\x80\x9C", "");   // left double quote
+    replace_all(src, "\xE2\x80\x9D", "");   // right double quote
+
+    std::string out;
+    out.reserve(src.size());
+    for (char c : src) {
+        switch (c) {
+            case '"': case '`': case '$': case '\\':
+            case '*': case '#': case '_': case '|': case '~': case '^':
+            case '{': case '}': case '[': case ']': case '<': case '>':
+                out += ' '; break;
+            case '\n': case '\r': case '\t': out += ' '; break;
+            default: out += c;
+        }
+    }
+    // Collapse repeated whitespace.
+    std::string collapsed;
+    collapsed.reserve(out.size());
+    bool prev_space = false;
+    for (char c : out) {
+        bool sp = (c == ' ');
+        if (sp && prev_space) continue;
+        collapsed += c;
+        prev_space = sp;
+    }
+    return collapsed;
+}
+
+static std::vector<std::string> split_tts_chunks(const std::string& text,
+                                                 size_t max_chars = 320) {
+    std::vector<std::string> chunks;
+    std::string cur;
+    size_t i = 0, n = text.size();
+    auto flush = [&]() {
+        size_t a = cur.find_first_not_of(" \t\r\n");
+        size_t b = cur.find_last_not_of(" \t\r\n");
+        if (a != std::string::npos) chunks.push_back(cur.substr(a, b - a + 1));
+        cur.clear();
+    };
+    while (i < n) {
+        char c = text[i++];
+        cur += c;
+        bool boundary = (c == '.' || c == '!' || c == '?' || c == '\n');
+        if (boundary) {
+            while (i < n && (text[i] == ' ' || text[i] == '\t')) ++i;
+            if (cur.size() >= 40 || c == '\n') flush();
+        } else if (cur.size() >= max_chars) {
+            size_t sp = cur.find_last_of(' ');
+            if (sp != std::string::npos && sp > 0) {
+                std::string rest = cur.substr(sp + 1);
+                cur = cur.substr(0, sp);
+                flush();
+                cur = rest;
+            } else {
+                flush();
+            }
+        }
+    }
+    flush();
+    return chunks;
 }
 
 static gboolean on_talk_anim_tick(gpointer) {
@@ -437,6 +663,7 @@ static gboolean on_talk_anim_tick(gpointer) {
 }
 
 static void stop_speaking_now() {
+    ++g_speak_gen;
     g_app.speaking = false;
     g_app.talk_frame = 0;
     int rc1 = system("spd-say -C >/dev/null 2>&1");
@@ -450,55 +677,77 @@ static void stop_speaking_now() {
 static void speak_async(const std::string& text) {
     if (!g_app.voice_mode || text.empty()) return;
     std::string clean = sanitize_for_tts(text);
+    if (clean.empty()) return;
     std::string eng = g_app.tts_engine;
     std::string voice = g_app.tts_voice;
     int rate = g_app.tts_rate;
     int pitch = g_app.tts_pitch;
 
+    uint64_t gen = ++g_speak_gen;
     g_app.speaking = true;
     if (g_app.shutup_btn) gtk_widget_set_sensitive(g_app.shutup_btn, TRUE);
     g_timeout_add(120, on_talk_anim_tick, nullptr);
 
-    std::thread([clean, eng, voice, rate, pitch]() {
+    std::thread([clean, eng, voice, rate, pitch, gen]() {
         const char* home = std::getenv("HOME");
         std::string hdir = home ? home : "/tmp";
         std::string piper_bin = hdir + "/.local/bin/piper";
         std::string piper_model = hdir + "/.local/share/piper-voices/en_US-lessac-medium.onnx";
         bool has_piper = (access(piper_model.c_str(), R_OK) == 0) &&
                          ((access(piper_bin.c_str(), X_OK) == 0) || system("command -v piper >/dev/null 2>&1") == 0);
+        bool has_spd = system("command -v spd-say >/dev/null 2>&1") == 0;
+        bool has_espeak = system("command -v espeak-ng >/dev/null 2>&1") == 0;
+        const std::string tmp_path = "/tmp/verity_tts_chunk.txt";
 
-        std::string cmd;
-        if (eng == "piper" && has_piper) {
-            std::string bin = (access(piper_bin.c_str(), X_OK) == 0) ? piper_bin : "piper";
-            // length-scale: <1 faster, >1 slower
-            double lscale = std::max(0.6, std::min(1.6, 1.0 - (rate / 120.0)));
-            char lbuf[32];
-            snprintf(lbuf, sizeof(lbuf), "%.2f", lscale);
-            cmd = "printf '%s\\n' \"" + clean + "\" | \"" + bin + "\" --model \"" + piper_model +
-                  "\" --length_scale " + std::string(lbuf) +
-                  " --output_file /tmp/verity_piper.wav >/dev/null 2>&1 && aplay -q /tmp/verity_piper.wav >/dev/null 2>&1";
-        } else if (system("command -v spd-say >/dev/null 2>&1") == 0) {
-            std::string spd_v = voice;
-            for (char& ch : spd_v) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-            if (spd_v.find("neural") != std::string::npos || spd_v.empty()) {
-                spd_v = "female1";
+        std::vector<std::string> chunks = split_tts_chunks(clean);
+        for (const std::string& chunk : chunks) {
+            if (g_speak_gen.load() != gen) break;
+            if (chunk.empty()) continue;
+            std::ofstream ofs(tmp_path, std::ios::binary | std::ios::trunc);
+            ofs << chunk;
+            ofs.close();
+
+            std::string cmd;
+            if (eng == "piper" && has_piper) {
+                std::string bin = (access(piper_bin.c_str(), X_OK) == 0) ? piper_bin : "piper";
+                double lscale = std::max(0.6, std::min(1.6, 1.0 - (rate / 120.0)));
+                char lbuf[32];
+                snprintf(lbuf, sizeof(lbuf), "%.2f", lscale);
+                cmd = "\"" + bin + "\" --model \"" + piper_model +
+                      "\" --length_scale " + std::string(lbuf) +
+                      " --output_file /tmp/verity_piper.wav < \"" + tmp_path +
+                      "\" >/dev/null 2>&1 && aplay -q /tmp/verity_piper.wav >/dev/null 2>&1";
+            } else if (has_spd) {
+                std::string spd_v = voice;
+                for (char& ch : spd_v) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+                if (spd_v.find("neural") != std::string::npos || spd_v.empty()) {
+                    spd_v = "female1";
+                }
+                cmd = "spd-say -w -t \"" + spd_v + "\" -r " + std::to_string(rate) +
+                      " -p " + std::to_string(pitch) + " < \"" + tmp_path +
+                      "\" >/dev/null 2>&1";
+            } else if (has_espeak) {
+                cmd = "espeak-ng -f \"" + tmp_path + "\" >/dev/null 2>&1";
             }
-            cmd = "spd-say -w -t \"" + spd_v + "\" -r " + std::to_string(rate) +
-                  " -p " + std::to_string(pitch) + " \"" + clean + "\" >/dev/null 2>&1";
-        } else if (system("command -v espeak-ng >/dev/null 2>&1") == 0) {
-            cmd = "espeak-ng \"" + clean + "\" >/dev/null 2>&1";
+            if (!cmd.empty()) {
+                int rc = system(cmd.c_str());
+                (void)rc;
+            }
+            if (g_speak_gen.load() != gen) break;
         }
-        if (!cmd.empty()) {
-            int rc = system(cmd.c_str());
-            (void)rc;
-        }
-        g_idle_add(+[](gpointer) -> gboolean {
-            g_app.speaking = false;
-            g_app.talk_frame = 0;
-            if (g_app.shutup_btn) gtk_widget_set_sensitive(g_app.shutup_btn, FALSE);
-            gtk_widget_queue_draw(g_app.face_area);
+
+        auto* genp = new uint64_t(gen);
+        g_idle_add(+[](gpointer p) -> gboolean {
+            uint64_t finished = *static_cast<uint64_t*>(p);
+            delete static_cast<uint64_t*>(p);
+            if (g_speak_gen.load() == finished) {
+                g_app.speaking = false;
+                g_app.talk_frame = 0;
+                if (g_app.shutup_btn) gtk_widget_set_sensitive(g_app.shutup_btn, FALSE);
+                gtk_widget_queue_draw(g_app.face_area);
+            }
             return G_SOURCE_REMOVE;
-        }, nullptr);
+        }, genp);
     }).detach();
 }
 
@@ -517,12 +766,67 @@ static gboolean on_stream_chunk(gpointer data) {
     return G_SOURCE_REMOVE;
 }
 
+struct StatusMsg {
+    bool busy = false;
+    std::string phase;
+    std::string tool;
+};
+
+static gboolean on_status_update(gpointer data) {
+    auto* m = static_cast<StatusMsg*>(data);
+    // A poll already in flight when Stop was pressed may report a stale non-cancel phase.
+    if (g_cancel_flag.load() && m->busy && m->phase != "cancelling") {
+        delete m;
+        return G_SOURCE_REMOVE;
+    }
+    apply_status_ui(m->busy, m->phase, m->tool);
+    delete m;
+    return G_SOURCE_REMOVE;
+}
+
+static gboolean on_status_poll_tick(gpointer) {
+    if (!g_app.thinking) {
+        g_app.status_poll_id = 0;
+        return G_SOURCE_REMOVE;
+    }
+    if (g_status_poll_inflight.exchange(true)) {
+        return G_SOURCE_CONTINUE;
+    }
+    std::thread([]() {
+        std::string raw = agent_status();
+        g_status_poll_inflight.store(false);
+        if (raw.empty()) return;
+        bool busy = agent_json_bool(raw, "busy");
+        std::string phase = json_mini::extract_string_field(raw, "phase");
+        std::string tool = json_mini::extract_string_field(raw, "current_tool");
+        g_idle_add(on_status_update, new StatusMsg{busy, phase, tool});
+    }).detach();
+    return G_SOURCE_CONTINUE;
+}
+
+static void start_status_poll() {
+    if (g_app.status_poll_id != 0) return;
+    g_app.status_poll_id = g_timeout_add(1000, on_status_poll_tick, nullptr);
+}
+
+static void stop_status_poll() {
+    if (g_app.status_poll_id != 0) {
+        g_source_remove(g_app.status_poll_id);
+        g_app.status_poll_id = 0;
+    }
+}
+
 static gboolean on_ai_done(gpointer data) {
     auto* r = static_cast<AsyncResult*>(data);
+    stop_status_poll();
     g_app.thinking = false;
     gtk_widget_set_sensitive(g_app.send_btn, TRUE);
+    bool was_cancelled = g_cancel_flag.exchange(false);
+    apply_status_ui(false, "idle", "");
     gtk_widget_queue_draw(g_app.face_area);
-    if (!r->resp.ok) {
+    if (was_cancelled) {
+        append_chat_raw("\n[Stopped]");
+    } else if (!r->resp.ok) {
         append_chat_raw("\n[Error] " + r->resp.text);
     } else if (g_app.voice_mode) {
         speak_async(r->resp.text);
@@ -531,17 +835,219 @@ static gboolean on_ai_done(gpointer data) {
     return G_SOURCE_REMOVE;
 }
 
+static void set_vision_btns_sensitive(bool sens) {
+    if (g_app.screen_btn)  gtk_widget_set_sensitive(g_app.screen_btn, sens);
+    if (g_app.explain_btn) gtk_widget_set_sensitive(g_app.explain_btn, sens);
+    if (g_app.ocr_btn)     gtk_widget_set_sensitive(g_app.ocr_btn, sens);
+    if (g_app.solve_btn)   gtk_widget_set_sensitive(g_app.solve_btn, sens);
+}
+
+static void reanchor_idle() {
+    g_idle_add(+[](gpointer) -> gboolean { anchor_bottom_left(); return G_SOURCE_REMOVE; }, nullptr);
+}
+
+struct ScreenCaptureMsg {
+    bool ok = false;
+    std::string thumb_path;
+    std::string error;
+};
+
+static gboolean on_screen_capture_done(gpointer data) {
+    auto* m = static_cast<ScreenCaptureMsg*>(data);
+    g_app.screen_busy = false;
+    set_vision_btns_sensitive(true);
+    if (m->ok) {
+        GError* err = nullptr;
+        GdkPixbuf* pb = gdk_pixbuf_new_from_file_at_scale(m->thumb_path.c_str(), 300, 120, TRUE, &err);
+        if (pb) {
+            if (g_app.preview_img) gtk_image_set_from_pixbuf(GTK_IMAGE(g_app.preview_img), pb);
+            g_object_unref(pb);
+            if (!g_app.body_visible) {
+                g_app.body_visible = true;
+                if (g_app.body_box) gtk_widget_show(g_app.body_box);
+                if (g_app.hide_btn) gtk_button_set_label(GTK_BUTTON(g_app.hide_btn), "👁");
+            }
+            if (g_app.preview_box) gtk_widget_show_all(g_app.preview_box);
+            reanchor_idle();
+        } else {
+            if (err) g_error_free(err);
+            append_chat("Verity", "Screen captured, but the preview image could not be loaded.");
+        }
+    } else {
+        append_chat("Verity", m->error.empty() ? "Screen capture failed." : m->error);
+    }
+    delete m;
+    return G_SOURCE_REMOVE;
+}
+
+static void trigger_screen_capture(const std::string& mode) {
+    if (g_app.screen_busy || g_app.thinking) return;
+    g_app.screen_busy = true;
+    set_vision_btns_sensitive(false);
+    std::string m = mode;
+    std::thread([m]() {
+        auto* out = new ScreenCaptureMsg{};
+        if (!agent_health()) {
+            out->error = "Verity agent is offline (start the local agent on :8765).";
+        } else {
+            std::string raw = agent_capture(m);
+            std::string thumb = json_mini::extract_string_field(raw, "thumb_path");
+            if (thumb.empty()) thumb = "/tmp/verity_screen_thumb.png";
+            if (!raw.empty() && access(thumb.c_str(), R_OK) == 0) {
+                out->ok = true;
+                out->thumb_path = thumb;
+            } else {
+                std::string err = json_mini::extract_string_field(raw, "detail");
+                if (err.empty()) err = json_mini::extract_string_field(raw, "error");
+                out->error = err.empty() ? "Screen capture failed." : err;
+            }
+        }
+        g_idle_add(on_screen_capture_done, out);
+    }).detach();
+}
+
+struct VisionMsg {
+    std::string text;
+};
+
+static gboolean on_vision_done(gpointer data) {
+    auto* m = static_cast<VisionMsg*>(data);
+    g_app.thinking = false;
+    set_vision_btns_sensitive(true);
+    if (g_app.face_area) gtk_widget_queue_draw(g_app.face_area);
+    append_chat("Verity", m->text.empty() ? "(no result)" : m->text);
+    delete m;
+    return G_SOURCE_REMOVE;
+}
+
+static void trigger_vision_action(const std::string& kind) {
+    if (g_app.screen_busy || g_app.thinking) return;
+    set_vision_btns_sensitive(false);
+    g_app.thinking = true;
+    if (g_app.face_area) gtk_widget_queue_draw(g_app.face_area);
+    std::string k = kind;
+    std::thread([k]() {
+        auto* out = new VisionMsg{};
+        if (!agent_health()) {
+            out->text = "Verity agent is offline (start the local agent on :8765).";
+        } else if (k == "explain") {
+            std::string raw = agent_explain("Explain what is shown on screen and extract the key text");
+            std::string v = json_mini::extract_string_field(raw, "answer");
+            if (v.empty()) v = json_mini::extract_string_field(raw, "detail");
+            out->text = v.empty() ? raw : v;
+        } else if (k == "ocr") {
+            std::string raw = agent_post_json("/vision/ocr", "{}", 120);
+            std::string v = json_mini::extract_string_field(raw, "text");
+            if (v.empty()) v = json_mini::extract_string_field(raw, "detail");
+            out->text = v.empty() ? raw : v;
+        } else {
+            std::string raw = agent_post_json("/vision/solve", "{}", 120);
+            std::string v = json_mini::extract_string_field(raw, "result");
+            if (v.empty()) v = json_mini::extract_string_field(raw, "symbolic");
+            if (v.empty()) v = json_mini::extract_string_field(raw, "error");
+            if (v.empty()) v = json_mini::extract_string_field(raw, "detail");
+            out->text = v.empty() ? raw : v;
+        }
+        g_idle_add(on_vision_done, out);
+    }).detach();
+}
+
+struct ApprovalMsg {
+    std::string action_id;
+    std::string tool;
+};
+
+struct ResolveMsg {
+    std::string raw;
+};
+
+static gboolean on_resolve_done(gpointer data) {
+    auto* m = static_cast<ResolveMsg*>(data);
+    append_chat("Verity", m->raw.empty() ? "Done." : m->raw);
+    delete m;
+    return G_SOURCE_REMOVE;
+}
+
+static gboolean on_approval_required(gpointer data) {
+    auto* m = static_cast<ApprovalMsg*>(data);
+    g_app.pending_action_id = m->action_id;
+    std::string label = m->tool.empty()
+        ? "Verity wants to run a device action — approve?"
+        : "Verity wants to run '" + m->tool + "' — approve?";
+    if (g_app.approval_lbl) gtk_label_set_text(GTK_LABEL(g_app.approval_lbl), label.c_str());
+    if (g_app.approve_btn) gtk_widget_set_sensitive(g_app.approve_btn, TRUE);
+    if (g_app.deny_btn) gtk_widget_set_sensitive(g_app.deny_btn, TRUE);
+    if (g_app.approval_box) gtk_widget_show_all(g_app.approval_box);
+    reanchor_idle();
+    delete m;
+    return G_SOURCE_REMOVE;
+}
+
+static void resolve_pending_action(bool approve) {
+    if (g_app.pending_action_id.empty()) return;
+    std::string id = g_app.pending_action_id;
+    g_app.pending_action_id.clear();
+    if (g_app.approval_box) gtk_widget_hide(g_app.approval_box);
+    if (g_app.win) gtk_window_resize(GTK_WINDOW(g_app.win), 1, 1);
+    reanchor_idle();
+    std::thread([id, approve]() {
+        auto* out = new ResolveMsg{agent_resolve(id, approve)};
+        g_idle_add(on_resolve_done, out);
+    }).detach();
+}
+
 static void send_prompt_text(const std::string& prompt) {
     if (g_app.thinking || prompt.empty()) return;
+    // A manual reply supersedes any pending approval bar to avoid a stale action.
+    if (g_app.approval_box) gtk_widget_hide(g_app.approval_box);
+    g_app.pending_action_id.clear();
     append_chat("You", prompt);
     append_chat("Verity", ""); // start Verity line for live token streaming
 
+    g_cancel_flag.store(false);
     g_app.thinking = true;
     gtk_widget_set_sensitive(g_app.send_btn, FALSE);
-    gtk_widget_queue_draw(g_app.face_area);
+    apply_status_ui(true, "thinking", "");
+    start_status_poll();
 
     AiConfig cfg = g_app.ai;
     std::thread([cfg, prompt]() {
+        // Prefer the local Verity Agent when its daemon is running.
+        if (agent_health()) {
+            AiResponse acc;
+            acc.ok = true;
+            agent_chat_stream(prompt, [&acc](const AgentEvent& ev) {
+                if (ev.type == "token") {
+                    acc.text += ev.text;
+                    g_idle_add(on_stream_chunk, new StreamChunkMsg{ev.text});
+                } else if (ev.type == "status") {
+                    bool busy = ev.busy;
+                    std::string phase = ev.phase;
+                    if (phase.empty()) phase = busy ? "thinking" : "idle";
+                    g_idle_add(on_status_update, new StatusMsg{busy, phase, ev.tool});
+                } else if (ev.type == "tool_start") {
+                    g_idle_add(on_stream_chunk, new StreamChunkMsg{"\n[" + ev.tool + "] "});
+                    g_idle_add(on_status_update, new StatusMsg{true, "tool", ev.tool});
+                } else if (ev.type == "tool_result") {
+                    // quiet success; errors surface via chat text if any
+                } else if (ev.type == "done") {
+                    // Never drop a final message even if the agent skipped token streaming.
+                    if (acc.text.empty() && !ev.text.empty()) {
+                        acc.text = ev.text;
+                        g_idle_add(on_stream_chunk, new StreamChunkMsg{ev.text});
+                    }
+                } else if (ev.type == "approval_required") {
+                    std::string aid = !ev.action_id.empty() ? ev.action_id : ev.text;
+                    g_idle_add(on_approval_required, new ApprovalMsg{aid, ev.tool});
+                    g_idle_add(on_status_update, new StatusMsg{true, "waiting_approval", ev.tool});
+                } else if (ev.type == "error") {
+                    acc.ok = false;
+                    acc.text = ev.text;
+                }
+            }, 180, "default", &g_cancel_flag);
+            g_idle_add(on_ai_done, new AsyncResult{acc});
+            return;
+        }
         AiResponse res = query_ai_stream(cfg, prompt, [](const std::string& tok) {
             g_idle_add(on_stream_chunk, new StreamChunkMsg{tok});
         });
@@ -618,7 +1124,41 @@ static gboolean on_theme_tick(gpointer) {
     return G_SOURCE_CONTINUE;
 }
 
+static void on_screen_menu_activate(GtkMenuItem* item, gpointer) {
+    const char* mode = static_cast<const char*>(g_object_get_data(G_OBJECT(item), "mode"));
+    trigger_screen_capture(mode ? mode : "full");
+}
+
+static gboolean on_screen_btn_press(GtkWidget*, GdkEventButton* ev, gpointer) {
+    if (ev->button != 3) return FALSE;
+    GtkWidget* menu = gtk_menu_new();
+    const char* labels[] = {"Full Screen", "Region", "Window"};
+    const char* modes[]  = {"full", "region", "window"};
+    for (int i = 0; i < 3; ++i) {
+        GtkWidget* item = gtk_menu_item_new_with_label(labels[i]);
+        g_object_set_data_full(G_OBJECT(item), "mode", g_strdup(modes[i]), g_free);
+        g_signal_connect(item, "activate", G_CALLBACK(on_screen_menu_activate), nullptr);
+        gtk_menu_shell_append(GTK_MENU_SHELL(menu), item);
+    }
+    gtk_widget_show_all(menu);
+    gtk_menu_popup_at_pointer(GTK_MENU(menu), reinterpret_cast<GdkEvent*>(ev));
+    return TRUE;
+}
+
 int main(int argc, char** argv) {
+    SingleInstanceLock instance_lock("theme-companion");
+    if (!instance_lock.acquired()) {
+        const std::string& pid = instance_lock.running_pid();
+        if (pid.empty()) {
+            std::fprintf(stderr, "theme-companion is already running; exiting.\n");
+        } else {
+            std::fprintf(stderr,
+                         "theme-companion is already running (pid %s); exiting.\n",
+                         pid.c_str());
+        }
+        return 0;
+    }
+
     curl_global_init(CURL_GLOBAL_DEFAULT);
     gtk_init(&argc, &argv);
 
@@ -650,7 +1190,7 @@ int main(int argc, char** argv) {
 
     GtkWidget* card = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
     gtk_style_context_add_class(gtk_widget_get_style_context(card), "ts-ai-card");
-    gtk_widget_set_size_request(card, 340, -1);
+    gtk_widget_set_size_request(card, 380, -1);
 
     // Header row: Verity Face + Title/Status + Mode + Keys + Hide
     GtkWidget* hdr = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
@@ -673,8 +1213,10 @@ int main(int argc, char** argv) {
     gtk_style_context_add_class(gtk_widget_get_style_context(title_lbl), "ts-ai-title");
 
     std::string init_st = g_app.ai.provider + " (" + g_app.ai.model + ")";
-    g_app.status_lbl = gtk_label_new(init_st.c_str());
+    g_app.status_lbl = gtk_label_new("Idle");
     gtk_label_set_xalign(GTK_LABEL(g_app.status_lbl), 0.0);
+    gtk_label_set_ellipsize(GTK_LABEL(g_app.status_lbl), PANGO_ELLIPSIZE_END);
+    gtk_widget_set_tooltip_text(g_app.status_lbl, init_st.c_str());
     gtk_style_context_add_class(gtk_widget_get_style_context(g_app.status_lbl), "ts-ai-status");
 
     gtk_box_pack_start(GTK_BOX(title_col), title_lbl, FALSE, FALSE, 0);
@@ -706,6 +1248,15 @@ int main(int argc, char** argv) {
         stop_speaking_now();
     }), nullptr);
 
+    g_app.screen_btn = gtk_button_new_with_label("📸");
+    gtk_widget_set_tooltip_text(g_app.screen_btn, "Capture screen (left-click: full, right-click: menu)");
+    gtk_style_context_add_class(gtk_widget_get_style_context(g_app.screen_btn), "ts-ai-btn");
+    gtk_widget_add_events(g_app.screen_btn, GDK_BUTTON_PRESS_MASK);
+    g_signal_connect(g_app.screen_btn, "clicked", G_CALLBACK(+[](GtkButton*, gpointer) {
+        trigger_screen_capture("full");
+    }), nullptr);
+    g_signal_connect(g_app.screen_btn, "button-press-event", G_CALLBACK(on_screen_btn_press), nullptr);
+
     g_app.keys_btn = gtk_button_new_with_label("🔑");
     gtk_widget_set_tooltip_text(g_app.keys_btn, "Provider, API Keys & Voice Controls");
     gtk_style_context_add_class(gtk_widget_get_style_context(g_app.keys_btn), "ts-ai-btn");
@@ -731,11 +1282,32 @@ int main(int argc, char** argv) {
         toggle_body_visibility();
     }), nullptr);
 
+    g_app.new_session_btn = gtk_button_new_with_label("↺");
+    gtk_widget_set_tooltip_text(g_app.new_session_btn, "New Session — clear context and transcript");
+    gtk_style_context_add_class(gtk_widget_get_style_context(g_app.new_session_btn), "ts-ai-btn");
+    g_signal_connect(g_app.new_session_btn, "clicked", G_CALLBACK(+[](GtkButton*, gpointer) {
+        if (g_app.thinking) return;
+        if (g_app.approval_box) gtk_widget_hide(g_app.approval_box);
+        g_app.pending_action_id.clear();
+        if (g_app.chat_buf) gtk_text_buffer_set_text(g_app.chat_buf, "", 0);
+        gtk_widget_set_sensitive(g_app.new_session_btn, FALSE);
+        std::thread([]() {
+            agent_reset_session("default");
+            g_idle_add(+[](gpointer) -> gboolean {
+                if (g_app.new_session_btn) gtk_widget_set_sensitive(g_app.new_session_btn, TRUE);
+                append_chat("System", "Started a new session.");
+                return G_SOURCE_REMOVE;
+            }, nullptr);
+        }).detach();
+    }), nullptr);
+
     gtk_box_pack_start(GTK_BOX(hdr), g_app.face_area, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(hdr), drag_box, TRUE, TRUE, 0);
     gtk_box_pack_start(GTK_BOX(hdr), g_app.mode_btn, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(hdr), g_app.shutup_btn, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(hdr), g_app.screen_btn, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(hdr), g_app.keys_btn, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(hdr), g_app.new_session_btn, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(hdr), g_app.hide_btn, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(card), hdr, FALSE, FALSE, 0);
 
@@ -778,6 +1350,23 @@ int main(int argc, char** argv) {
     gtk_entry_set_visibility(GTK_ENTRY(g_app.key_entry), FALSE);
     gtk_entry_set_text(GTK_ENTRY(g_app.key_entry), g_app.ai.api_key.c_str());
     gtk_style_context_add_class(gtk_widget_get_style_context(g_app.key_entry), "ts-ai-entry");
+
+    // Privileges — one switch grants Verity every capability.
+    GtkWidget* priv_hdr = gtk_label_new("Privileges (Full Access = no approvals)");
+    gtk_label_set_xalign(GTK_LABEL(priv_hdr), 0.0);
+    gtk_style_context_add_class(gtk_widget_get_style_context(priv_hdr), "ts-ai-status");
+
+    g_app.full_access_chk = gtk_check_button_new_with_label("🔓 Full Access — all privileges, no approval prompts");
+    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g_app.full_access_chk), g_app.full_access);
+    gtk_style_context_add_class(gtk_widget_get_style_context(g_app.full_access_chk), "ts-ai-status");
+
+    g_app.outside_home_chk = gtk_check_button_new_with_label("🌐 Allow file access outside home");
+    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g_app.outside_home_chk), g_app.allow_outside_home);
+    gtk_style_context_add_class(gtk_widget_get_style_context(g_app.outside_home_chk), "ts-ai-status");
+
+    g_app.default_browser_chk = gtk_check_button_new_with_label("🦁 Use system default browser (Brave/Firefox/Chrome)");
+    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g_app.default_browser_chk), g_app.browser_mode != "chromium");
+    gtk_style_context_add_class(gtk_widget_get_style_context(g_app.default_browser_chk), "ts-ai-status");
 
     // Voice Controls (Local Offline Piper Neural TTS or spd-say)
     GtkWidget* voice_hdr = gtk_label_new("Local Voice (run install-local-voice.sh for Piper)");
@@ -838,12 +1427,60 @@ int main(int argc, char** argv) {
     gtk_box_pack_start(GTK_BOX(g_app.settings_box), g_app.endpoint_entry, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(g_app.settings_box), g_app.stt_entry, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(g_app.settings_box), g_app.key_entry, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(g_app.settings_box), priv_hdr, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(g_app.settings_box), g_app.full_access_chk, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(g_app.settings_box), g_app.outside_home_chk, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(g_app.settings_box), g_app.default_browser_chk, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(g_app.settings_box), voice_hdr, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(g_app.settings_box), voice_row1, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(g_app.settings_box), rate_row, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(g_app.settings_box), pitch_row, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(g_app.settings_box), save_btn, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(g_app.body_box), g_app.settings_box, FALSE, FALSE, 0);
+
+    // Collapsible Screen Preview Strip (revealed after a capture)
+    g_app.preview_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
+    gtk_style_context_add_class(gtk_widget_get_style_context(g_app.preview_box), "ts-ai-panel");
+    g_app.preview_img = gtk_image_new();
+    gtk_box_pack_start(GTK_BOX(g_app.preview_box), g_app.preview_img, FALSE, FALSE, 0);
+
+    GtkWidget* preview_actions = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4);
+    g_app.explain_btn = gtk_button_new_with_label("Explain");
+    gtk_widget_set_tooltip_text(g_app.explain_btn, "Explain the current screen");
+    gtk_style_context_add_class(gtk_widget_get_style_context(g_app.explain_btn), "ts-ai-btn");
+    g_signal_connect(g_app.explain_btn, "clicked", G_CALLBACK(+[](GtkButton*, gpointer) {
+        trigger_vision_action("explain");
+    }), nullptr);
+
+    g_app.ocr_btn = gtk_button_new_with_label("OCR");
+    gtk_widget_set_tooltip_text(g_app.ocr_btn, "Extract text from the current screen");
+    gtk_style_context_add_class(gtk_widget_get_style_context(g_app.ocr_btn), "ts-ai-btn");
+    g_signal_connect(g_app.ocr_btn, "clicked", G_CALLBACK(+[](GtkButton*, gpointer) {
+        trigger_vision_action("ocr");
+    }), nullptr);
+
+    g_app.solve_btn = gtk_button_new_with_label("Solve");
+    gtk_widget_set_tooltip_text(g_app.solve_btn, "Solve the math shown on screen");
+    gtk_style_context_add_class(gtk_widget_get_style_context(g_app.solve_btn), "ts-ai-btn");
+    g_signal_connect(g_app.solve_btn, "clicked", G_CALLBACK(+[](GtkButton*, gpointer) {
+        trigger_vision_action("solve");
+    }), nullptr);
+
+    GtkWidget* preview_close = gtk_button_new_with_label("✕");
+    gtk_widget_set_tooltip_text(preview_close, "Hide the screen preview");
+    gtk_style_context_add_class(gtk_widget_get_style_context(preview_close), "ts-ai-btn");
+    g_signal_connect(preview_close, "clicked", G_CALLBACK(+[](GtkButton*, gpointer) {
+        if (g_app.preview_box) gtk_widget_hide(g_app.preview_box);
+        if (g_app.win) gtk_window_resize(GTK_WINDOW(g_app.win), 1, 1);
+        reanchor_idle();
+    }), nullptr);
+
+    gtk_box_pack_start(GTK_BOX(preview_actions), g_app.explain_btn, TRUE, TRUE, 0);
+    gtk_box_pack_start(GTK_BOX(preview_actions), g_app.ocr_btn, TRUE, TRUE, 0);
+    gtk_box_pack_start(GTK_BOX(preview_actions), g_app.solve_btn, TRUE, TRUE, 0);
+    gtk_box_pack_start(GTK_BOX(preview_actions), preview_close, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(g_app.preview_box), preview_actions, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(g_app.body_box), g_app.preview_box, FALSE, FALSE, 0);
 
     // Scrollable Chat View
     GtkWidget* scroll = gtk_scrolled_window_new(nullptr, nullptr);
@@ -862,6 +1499,39 @@ int main(int argc, char** argv) {
     g_app.chat_buf = gtk_text_view_get_buffer(GTK_TEXT_VIEW(g_app.chat_view));
     gtk_container_add(GTK_CONTAINER(scroll), g_app.chat_view);
     gtk_box_pack_start(GTK_BOX(g_app.body_box), scroll, TRUE, TRUE, 0);
+
+    // Docked Tool-Approval Bar (revealed when the agent needs confirmation)
+    g_app.approval_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
+    gtk_style_context_add_class(gtk_widget_get_style_context(g_app.approval_box), "ts-ai-panel");
+
+    g_app.approval_lbl = gtk_label_new("Verity wants to run an action — approve?");
+    gtk_label_set_line_wrap(GTK_LABEL(g_app.approval_lbl), TRUE);
+    gtk_label_set_xalign(GTK_LABEL(g_app.approval_lbl), 0.0);
+    gtk_widget_set_size_request(g_app.approval_lbl, 290, -1);
+    gtk_style_context_add_class(gtk_widget_get_style_context(g_app.approval_lbl), "ts-ai-label");
+    gtk_box_pack_start(GTK_BOX(g_app.approval_box), g_app.approval_lbl, FALSE, FALSE, 0);
+
+    GtkWidget* appr_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    gtk_box_set_homogeneous(GTK_BOX(appr_row), TRUE);
+
+    g_app.approve_btn = gtk_button_new_with_label("Approve");
+    gtk_widget_set_tooltip_text(g_app.approve_btn, "Allow this action");
+    gtk_style_context_add_class(gtk_widget_get_style_context(g_app.approve_btn), "ts-ai-send");
+    g_signal_connect(g_app.approve_btn, "clicked", G_CALLBACK(+[](GtkButton*, gpointer) {
+        resolve_pending_action(true);
+    }), nullptr);
+
+    g_app.deny_btn = gtk_button_new_with_label("Deny");
+    gtk_widget_set_tooltip_text(g_app.deny_btn, "Block this action");
+    gtk_style_context_add_class(gtk_widget_get_style_context(g_app.deny_btn), "ts-ai-btn");
+    g_signal_connect(g_app.deny_btn, "clicked", G_CALLBACK(+[](GtkButton*, gpointer) {
+        resolve_pending_action(false);
+    }), nullptr);
+
+    gtk_box_pack_start(GTK_BOX(appr_row), g_app.approve_btn, TRUE, TRUE, 0);
+    gtk_box_pack_start(GTK_BOX(appr_row), g_app.deny_btn, TRUE, TRUE, 0);
+    gtk_box_pack_start(GTK_BOX(g_app.approval_box), appr_row, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(g_app.body_box), g_app.approval_box, FALSE, FALSE, 0);
 
     // Prompt Input Row + Mic + Send
     GtkWidget* inp_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 5);
@@ -886,8 +1556,22 @@ int main(int argc, char** argv) {
         trigger_send();
     }), nullptr);
 
+    g_app.stop_btn = gtk_button_new_with_label("⏹");
+    gtk_widget_set_tooltip_text(g_app.stop_btn, "Stop current response");
+    gtk_style_context_add_class(gtk_widget_get_style_context(g_app.stop_btn), "ts-ai-rec");
+    gtk_widget_set_sensitive(g_app.stop_btn, FALSE);
+    g_signal_connect(g_app.stop_btn, "clicked", G_CALLBACK(+[](GtkButton*, gpointer) {
+        g_cancel_flag.store(true);
+        apply_status_ui(true, "cancelling", "");
+        stop_speaking_now();
+        if (g_app.approval_box) gtk_widget_hide(g_app.approval_box);
+        g_app.pending_action_id.clear();
+        std::thread([]() { agent_cancel(); }).detach();
+    }), nullptr);
+
     gtk_box_pack_start(GTK_BOX(inp_row), g_app.prompt_entry, TRUE, TRUE, 0);
     gtk_box_pack_start(GTK_BOX(inp_row), g_app.mic_btn, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(inp_row), g_app.stop_btn, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(inp_row), g_app.send_btn, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(g_app.body_box), inp_row, FALSE, FALSE, 0);
 
@@ -899,17 +1583,29 @@ int main(int argc, char** argv) {
 
     gtk_widget_show_all(g_app.win);
     gtk_widget_hide(g_app.settings_box);
+    gtk_widget_hide(g_app.preview_box);
+    gtk_widget_hide(g_app.approval_box);
 
     int saved_x = 0, saved_y = 0;
-    if (load_window_pos(saved_x, saved_y)) {
+    int win_w = 0, win_h = 0;
+    gtk_window_get_size(GTK_WINDOW(g_app.win), &win_w, &win_h);
+    bool have_saved_pos = load_window_pos(saved_x, saved_y);
+    if (have_saved_pos && rect_visible_on_any_monitor(saved_x, saved_y, win_w, win_h)) {
         g_app.user_moved = true;
         gtk_window_move(GTK_WINDOW(g_app.win), saved_x, saved_y);
     } else {
+        g_app.user_moved = false;
+        if (have_saved_pos) {
+            std::remove((config_dir() + "/companion-pos.json").c_str());
+        }
         anchor_bottom_left();
     }
 
     g_signal_connect(g_app.win, "configure-event", G_CALLBACK(on_win_configure), nullptr);
-    g_signal_connect(g_app.win, "destroy", G_CALLBACK(gtk_main_quit), nullptr);
+    g_signal_connect(g_app.win, "destroy", G_CALLBACK(+[](GtkWidget*, gpointer) {
+        stop_status_poll();
+        gtk_main_quit();
+    }), nullptr);
     g_timeout_add_seconds(2, on_theme_tick, nullptr);
 
     gtk_main();
