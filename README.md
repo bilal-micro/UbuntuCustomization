@@ -46,3 +46,20 @@ chmod +x /home/micro/customization/theme-switcher.sh
 # Restore the latest backup
 ./theme-switcher.sh --restore
 ```
+
+## Verity Assistant
+
+The `widgets/cpp-assistant/` Verity stack (C++ `theme-companion` GUI + `verity-agent` systemd --user service) ships with a manual shutdown script that also turns off login auto-start:
+
+```bash
+cd widgets/cpp-assistant
+
+# Close the GUI and stop + disable the agent service (no auto-start next login)
+./close-verity.sh
+
+# Close the GUI only, keep the agent service running
+./close-verity.sh --keep-agent
+
+# Show actions without changing anything
+./close-verity.sh --dry-run
+```
