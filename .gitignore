@@ -3,3 +3,5 @@ __pycache__/
 *.o
 widgets/cpp-widgets/theme-widgets
 widgets/cpp-assistant/theme-companion
+widgets/cpp-assistant/agent/.venv/
+widgets/cpp-assistant/agent/.pytest_cache/
