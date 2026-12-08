@@ -1,0 +1,7 @@
+{
+  "uuid": "theme-widgets@local",
+  "name": "Theme Switcher Desktop Widgets",
+  "description": "Top-right sticky desktop widgets (Clock+Sec+Day, Uptime, CPU/RAM/Disk/Net, Scrollable Todo) styled by theme-switcher",
+  "shell-version": ["45", "46", "47"],
+  "version": 1
+}

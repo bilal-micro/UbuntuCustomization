@@ -1,0 +1,5 @@
+__pycache__/
+*.pyc
+*.o
+widgets/cpp-widgets/theme-widgets
+widgets/cpp-assistant/theme-companion
