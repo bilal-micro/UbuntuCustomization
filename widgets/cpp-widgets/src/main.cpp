@@ -1,10 +1,12 @@
 #include "../../cpp-assistant/src/json_mini.hpp"
+#include "../../cpp-assistant/src/single_instance.hpp"
 
 #include <gdk/gdk.h>
 #include <gtk/gtk.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 
+#include <cstdio>
 #include <ctime>
 #include <fstream>
 #include <sstream>
@@ -560,6 +562,19 @@ static void add_metric_row(GtkWidget* parent, const char* title, GtkWidget*& val
 }
 
 int main(int argc, char** argv) {
+    SingleInstanceLock instance_lock("theme-widgets");
+    if (!instance_lock.acquired()) {
+        const std::string& pid = instance_lock.running_pid();
+        if (pid.empty()) {
+            std::fprintf(stderr, "theme-widgets is already running; exiting.\n");
+        } else {
+            std::fprintf(stderr,
+                         "theme-widgets is already running (pid %s); exiting.\n",
+                         pid.c_str());
+        }
+        return 0;
+    }
+
     gtk_init(&argc, &argv);
 
     g_w.css = gtk_css_provider_new();

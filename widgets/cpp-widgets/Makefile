@@ -7,7 +7,7 @@ SRC      := src/main.cpp
 
 all: $(TARGET)
 
-$(TARGET): $(SRC) ../cpp-assistant/src/json_mini.hpp
+$(TARGET): $(SRC) ../cpp-assistant/src/json_mini.hpp ../cpp-assistant/src/single_instance.hpp
 	$(CXX) $(CXXFLAGS) -o $(TARGET) $(SRC) $(LDFLAGS)
 
 clean:
